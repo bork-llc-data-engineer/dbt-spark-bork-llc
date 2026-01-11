@@ -18,14 +18,14 @@ from __future__ import annotations
 
 import json
 import time
+import threading
 import requests
 
 from types import TracebackType
-from typing import Any, Dict, Optional, Union, Tuple, List, Set
+from typing import Any, Dict, Optional, Union, Tuple, List, Set, Hashable
 
 from dbt.adapters.exceptions import FailedToConnectError
 from dbt_common.exceptions import DbtRuntimeError
-
 
 from dbt.adapters.events.logging import AdapterLogger
 from dbt.utils import DECIMALS
@@ -36,8 +36,11 @@ from datetime import datetime
 logger = AdapterLogger("Spark")
 NUMBERS = DECIMALS + (int, float)
 
-DEFAULT_POLL_WAIT = 1
+DEFAULT_POLL_WAIT = 0.1
+
+# Доп. защита, чтобы не приаттачить одну и ту же Livy-сессию на разные слоты
 USED_LIVY_SESSIONS: Set[str] = set()
+
 
 class LivySession:
     def __init__(
@@ -46,12 +49,14 @@ class LivySession:
         auth: Any,
         headers: Dict[str, Any],
         verify_ssl_certificate: Optional[bool],
+        http: requests.Session,
     ) -> None:
         self.connect_url: str = connect_url
         self.auth = auth
         self.headers = headers
         self.session_id: Optional[str] = None
         self.verify_ssl_certificate = verify_ssl_certificate
+        self.http: requests.Session = http
 
     def __enter__(self) -> "LivySession":
         return self
@@ -66,15 +71,11 @@ class LivySession:
         return True
 
     def create_session(self, data: Dict[str, Any]) -> str:
-        # Create sessions
         response = None
         try:
-            response = requests.post(
+            response = self.http.post(
                 self.connect_url + "/sessions",
                 data=json.dumps(data),
-                headers=self.headers,
-                auth=self.auth,
-                verify=self.verify_ssl_certificate,
             )
             response.raise_for_status()
         except requests.exceptions.ConnectionError as c_err:
@@ -97,19 +98,15 @@ class LivySession:
 
         # Wait for started state
         while True:
-            res = requests.get(
+            res = self.http.get(
                 self.connect_url + "/sessions/" + self.session_id + "/state",
-                headers=self.headers,
-                auth=self.auth,
-                verify=self.verify_ssl_certificate,
             ).json()
 
-            if res["state"] == "idle":
+            if res.get("state") == "idle":
                 break
-            if res["state"] == "dead":
+            if res.get("state") == "dead":
                 print("ERROR, cannot create a livy interactive session")
                 raise FailedToConnectError("failed to connect")
-                return
 
             time.sleep(DEFAULT_POLL_WAIT)
 
@@ -121,28 +118,21 @@ class LivySession:
         logger.debug(f"Closing the livy session: {self.session_id}")
 
         try:
-            # delete the session_id
-            _ = requests.delete(
+            _ = self.http.delete(
                 f"{self.connect_url}/sessions/{self.session_id}",
-                headers=self.headers,
-                auth=self.auth,
-                verify=self.verify_ssl_certificate,
             )
         except Exception as ex:
             logger.error(f"Unable to close the livy session {self.session_id}, error: {ex}")
 
     def is_valid_session(self) -> bool:
-        res = requests.get(
+        res = self.http.get(
             f"{self.connect_url}/sessions/{self.session_id}/state",
-            headers=self.headers,
-            auth=self.auth,
-            verify=self.verify_ssl_certificate,
         ).json()
 
-        if res["state"] in ["not_started", "starting"]:
+        if res.get("state") in ["not_started", "starting"]:
             time.sleep(2 * DEFAULT_POLL_WAIT)
 
-        return res["state"] in ["not_started", "starting", "idle", "busy"]
+        return res.get("state") in ["not_started", "starting", "idle", "busy"]
 
 
 # cursor object - wrapped for livy API
@@ -162,6 +152,7 @@ class LivyCursor:
         auth: Any,
         headers: Dict[str, Any],
         verify_ssl_certificate: Optional[bool],
+        http: requests.Session,
     ) -> None:
         self._rows: Optional[List[Any]] = None
         self._schema: Any = None
@@ -170,8 +161,9 @@ class LivyCursor:
         self.auth = auth
         self.headers = headers
         self.verify_ssl_certificate = verify_ssl_certificate
+        self.http: requests.Session = http
 
-    def __enter__(self) -> LivyCursor:
+    def __enter__(self) -> "LivyCursor":
         return self
 
     def __exit__(
@@ -184,172 +176,77 @@ class LivyCursor:
         return True
 
     @property
-    def description(
-        self,
-    ) -> List[Tuple[str, str, None, None, None, None, bool]]:
-        """
-        Get the description.
-
-        Returns
-        -------
-        out : list[tuple[str, str, None, None, None, None, bool]]
-            The description.
-
-        Source
-        ------
-        https://github.com/mkleehammer/pyodbc/wiki/Cursor#description
-        """
+    def description(self) -> List[Tuple[str, str, None, None, None, None, bool]]:
         if self._schema is None:
             description: List[Tuple[str, str, None, None, None, None, bool]] = list()
         else:
             description = [
                 (
                     field["name"],
-                    field["type"],  # field['dataType'],
+                    field["type"],
                     None,
                     None,
                     None,
                     None,
-                    field["nullable"],
+                    field.get("nullable", True),
                 )
                 for field in self._schema
             ]
         return description
 
     def close(self) -> None:
-        """
-        Close the connection.
-
-        Source
-        ------
-        https://github.com/mkleehammer/pyodbc/wiki/Cursor#close
-        """
         self._rows = None
 
     def _submitLivyCode(self, code: str) -> "requests.models.Response":
-        # Submit code
         data = {"code": code}
-
-        res = requests.post(
+        res = self.http.post(
             f"{self.connect_url}/sessions/{self.session_id}/statements",
             data=json.dumps(data),
-            headers=self.headers,
-            auth=self.auth,
-            verify=self.verify_ssl_certificate,
         )
-
         return res
 
     def _getLivySQL(self, sql: str) -> str:
-        # Comment, what is going on?!
-        # The following code is actually injecting SQL to pyspark object for executing it via the Livy session - over an HTTP post request.
-        # Basically, it is like code inside a code. As a result the strings passed here in 'escapedSQL' variable are unescapted and interpreted on the server side.
-        # This may have repurcursions of code injection not only as SQL, but also arbritary Python code. An alternate way safer way to acheive this is still unknown.
-        # escapedSQL = sql.replace("\n", "\\n").replace('"', '\\\"')
-        # code = "val sprk_sql = spark.sql(\"" + escapedSQL + "\")\nval sprk_res=sprk_sql.collect\n%json sprk_res"  # .format(escapedSQL)
-
-        # TODO: since the above code is not changed to sending direct SQL to the livy backend, client side string escaping is probably not needed
-        code = sql
-
-        # print(code)
-
-        return code
+        return sql
 
     def _getLivyResult(self, res_obj: "requests.models.Response") -> Dict[Any, Any]:
         json_res = res_obj.json()
 
         while True:
-            res = requests.get(
+            res = self.http.get(
                 f"{self.connect_url}/sessions/{self.session_id}/statements/{repr(json_res['id'])}",
-                headers=self.headers,
-                auth=self.auth,
-                verify=self.verify_ssl_certificate,
             ).json()
 
-            # print(res)
-
-            if res["state"] == "available":
+            if res.get("state") == "available":
                 return res
             time.sleep(DEFAULT_POLL_WAIT)
 
     def execute(self, sql: str, *parameters: Any) -> None:
-        """
-        Execute a sql statement.
-
-        Parameters
-        ----------
-        sql : str
-            Execute a sql statement.
-        *parameters : Any
-            The parameters.
-
-        Raises
-        ------
-        NotImplementedError
-            If there are parameters given. We do not format sql statements.
-
-        Source
-        ------
-        https://github.com/mkleehammer/pyodbc/wiki/Cursor#executesql-parameters
-        """
         if len(parameters) > 0:
             sql = sql % parameters
-
-        # TODO: handle parameterised sql
 
         res = self._getLivyResult(self._submitLivyCode(self._getLivySQL(sql)))
 
         if res["output"]["status"] == "ok":
-            # values = res['output']['data']['application/json']
             values = res["output"]["data"]["application/json"]
             if len(values) >= 1:
-                self._rows = values["data"]  # values[0]['values']
-                self._schema = values["schema"]["fields"]  # values[0]['schema']
-                # print("rows", self._rows)
-                # print("schema", self._schema)
+                self._rows = values["data"]
+                self._schema = values["schema"]["fields"]
             else:
                 self._rows = []
                 self._schema = []
         else:
             self._rows = None
             self._schema = None
-
             raise DbtRuntimeError("Error while executing query: " + res["output"]["evalue"])
 
     def fetchall(self) -> Optional[List[Tuple]]:
-        """
-        Fetch all data.
-
-        Returns
-        -------
-        out : list() | None
-            The rows.
-
-        Source
-        ------
-        https://github.com/mkleehammer/pyodbc/wiki/Cursor#fetchall
-        """
         return self._rows
 
     def fetchone(self) -> Optional[Tuple]:
-        """
-        Fetch the first output.
-
-        Returns
-        -------
-        out : one row | None
-            The first row.
-
-        Source
-        ------
-        https://github.com/mkleehammer/pyodbc/wiki/Cursor#fetchone
-        """
-
         if self._rows is not None and len(self._rows) > 0:
             row = self._rows.pop(0)
         else:
             row = None
-
         return row
 
 
@@ -370,7 +267,10 @@ class LivyConnection:
         headers: Dict[str, Any],
         session_params: Dict[str, Any],
         verify_ssl_certificate: Optional[bool],
-        session_manager: Optional["LivyConnectionManager"] = None
+        http: requests.Session,
+        session_manager: Optional["LivyConnectionManager"] = None,
+        pool_slot: Optional[int] = None,
+        lease_owner_thread_id: Optional[Hashable] = None,
     ) -> None:
         self.connect_url: str = connect_url
         self.session_id: Optional[str] = session_id
@@ -378,12 +278,21 @@ class LivyConnection:
         self.headers: Dict[str, Any] = headers
         self.session_params: Dict[str, Any] = session_params
         self.verify_ssl_certificate: Optional[bool] = verify_ssl_certificate
+        self.http: requests.Session = http
 
         self._cursor: "LivyCursor" = LivyCursor(
-            self.connect_url, self.session_id, self.auth, self.headers, self.verify_ssl_certificate
+            self.connect_url,
+            self.session_id,
+            self.auth,
+            self.headers,
+            self.verify_ssl_certificate,
+            http=self.http,
         )
 
         self.session_manager: Optional["LivyConnectionManager"] = session_manager
+        self.pool_slot: Optional[int] = pool_slot
+        self.lease_owner_thread_id: Optional[Hashable] = lease_owner_thread_id
+        self._closed: bool = False
 
     def get_session_id(self) -> Optional[str]:
         return self.session_id
@@ -398,26 +307,25 @@ class LivyConnection:
         return self.connect_url
 
     def cursor(self) -> "LivyCursor":
-        """
-        Get a cursor.
-
-        Returns
-        -------
-        out : Cursor
-            The cursor.
-        """
         return self._cursor
 
     def close(self) -> None:
-        """
-        Close the connection.
-
-        Source
-        ------
-        https://github.com/mkleehammer/pyodbc/wiki/Cursor#close
-        """
         logger.debug("Connection.close()")
-        self._cursor.close()
+
+        if self._closed:
+            return
+        self._closed = True
+
+        try:
+            self._cursor.close()
+        finally:
+            # ВАЖНО: release слота пула
+            if (
+                self.session_manager is not None
+                and self.pool_slot is not None
+                and self.lease_owner_thread_id is not None
+            ):
+                self.session_manager.release(self.lease_owner_thread_id, self.pool_slot)
 
     def __exit__(
         self,
@@ -430,8 +338,80 @@ class LivyConnection:
 
 
 class LivyConnectionManager:
-    def __init__(self) -> None:
-        self.livy_global_session: Optional[LivySession] = None
+    """
+    НАСТОЯЩИЙ пул Livy SQL sessions.
+
+    - pool_size слотов: slot -> отдельная LivySession (и свой session_id)
+    - sticky выдача слота на dbt thread_id + refs (реентерабельные connect/close внутри потока)
+    - отдельный requests.Session на слот (без гонок по headers/auth)
+    """
+
+    def __init__(self, pool_size: int = 1, keep_session_alive: bool = True) -> None:
+        self.pool_size = max(int(pool_size or 1), 1)
+        self.keep_session_alive = bool(keep_session_alive)
+
+        self._lock = threading.Lock()
+
+        self._sessions_by_slot: Dict[int, LivySession] = {}
+        self._http_by_slot: Dict[int, requests.Session] = {}
+
+        # thread_id -> {"slot": int, "refs": int}
+        self._thread_lease: Dict[Hashable, Dict[str, int]] = {}
+
+    def _get_or_create_http_session_for_slot(
+        self,
+        slot: int,
+        auth: Any,
+        headers: Dict[str, Any],
+        verify_ssl_certificate: Optional[bool],
+    ) -> requests.Session:
+        http = self._http_by_slot.get(slot)
+        if http is None:
+            http = requests.Session()
+            self._http_by_slot[slot] = http
+
+        http.auth = auth
+        http.headers.clear()
+        http.headers.update(headers)
+        http.verify = verify_ssl_certificate
+        return http
+
+    def _pick_slot_for_thread(self, thread_id: Hashable) -> int:
+        lease = self._thread_lease.get(thread_id)
+        if lease is not None:
+            lease["refs"] += 1
+            return int(lease["slot"])
+
+        # сначала — свободный слот (пока не заняли все)
+        used_slots = {v["slot"] for v in self._thread_lease.values()}
+        for slot in range(self.pool_size):
+            if slot not in used_slots:
+                self._thread_lease[thread_id] = {"slot": slot, "refs": 1}
+                return slot
+
+        # потоков больше, чем слотов → шарим (но минимум pool_size разных потоков будут на разных слотах)
+        slot = hash(thread_id) % self.pool_size
+        self._thread_lease[thread_id] = {"slot": slot, "refs": 1}
+        return slot
+
+    def release(self, thread_id: Hashable, slot: int) -> None:
+        with self._lock:
+            lease = self._thread_lease.get(thread_id)
+            if lease is None:
+                return
+            if int(lease["slot"]) != int(slot):
+                return
+
+            lease["refs"] -= 1
+            if lease["refs"] <= 0:
+                self._thread_lease.pop(thread_id, None)
+
+    def _taken_session_ids(self) -> Set[str]:
+        ids: Set[str] = set()
+        for s in self._sessions_by_slot.values():
+            if s.session_id is not None:
+                ids.add(str(s.session_id))
+        return ids
 
     def connect(
         self,
@@ -441,83 +421,128 @@ class LivyConnectionManager:
         auth_type: Optional[str],
         session_params: Dict[str, Any],
         verify_ssl_certificate: Optional[bool],
+        thread_id: Optional[Hashable] = None,
     ) -> "LivyConnection":
         logger.debug("Using HTTP auth")
         auth = requests.auth.HTTPBasicAuth(user, password)
 
-        # the following opens an spark / sql session
         data: Dict[str, Any] = {"kind": "sql", "conf": session_params}
-
-        # 👇 НОВОЕ: идентифицируем сессию через Livy proxyUser
         if user:
             data["proxyUser"] = user
 
         headers = {"Content-Type": "application/json"}
 
-        if self.livy_global_session is None:
-            self.livy_global_session = LivySession(
-                connect_url, auth, headers, verify_ssl_certificate
-            )
+        if thread_id is None:
+            thread_id = threading.get_ident()
 
-            existing_id = self._find_existing_session(
-                connect_url, auth, headers, verify_ssl_certificate, user
-            )
-            if existing_id is not None:
-                logger.debug(f"Attaching to existing livy session: {existing_id}")
-                self.livy_global_session.session_id = existing_id
+        with self._lock:
+            slot = self._pick_slot_for_thread(thread_id)
+            http = self._get_or_create_http_session_for_slot(slot, auth, headers, verify_ssl_certificate)
+
+            session = self._sessions_by_slot.get(slot)
+
+            if session is None:
+                session = LivySession(connect_url, auth, headers, verify_ssl_certificate, http=http)
+
+                existing_id = self._find_existing_session(
+                    connect_url, http, user, exclude_ids=self._taken_session_ids()
+                )
+                if existing_id is not None:
+                    logger.debug(f"Attaching to existing livy session: {existing_id}")
+                    session.session_id = existing_id
+                else:
+                    session.create_session(data)
+
+                self._sessions_by_slot[slot] = session
+
             else:
-                self.livy_global_session.create_session(data)
+                # URL поменялся — пересоздадим слот
+                if session.connect_url != connect_url:
+                    try:
+                        session.delete_session()
+                    except Exception:
+                        pass
 
-        elif self.livy_global_session.is_valid_session() is False:
-            existing_id = self._find_existing_session(
-                connect_url, auth, headers, verify_ssl_certificate, user
+                    session = LivySession(connect_url, auth, headers, verify_ssl_certificate, http=http)
+                    existing_id = self._find_existing_session(
+                        connect_url, http, user, exclude_ids=self._taken_session_ids()
+                    )
+                    if existing_id is not None:
+                        session.session_id = existing_id
+                    else:
+                        session.create_session(data)
+
+                    self._sessions_by_slot[slot] = session
+
+                # Сессия невалидна — реаттачим/создаём
+                elif session.is_valid_session() is False:
+                    existing_id = self._find_existing_session(
+                        connect_url, http, user, exclude_ids=self._taken_session_ids()
+                    )
+                    if existing_id is not None:
+                        logger.debug(f"Re-attaching to existing livy session: {existing_id}")
+                        session.session_id = existing_id
+                    else:
+                        session.create_session(data)
+
+            sid = session.session_id
+            if sid is not None:
+                USED_LIVY_SESSIONS.add(str(sid))
+
+            logger.debug(f"Spark adapter: [LIVY POOL] thread_id={thread_id}, slot={slot}, session_id={sid}")
+
+            return LivyConnection(
+                connect_url=connect_url,
+                session_id=session.session_id,
+                auth=auth,
+                headers=headers,
+                session_params=session_params,
+                verify_ssl_certificate=verify_ssl_certificate,
+                http=http,
+                session_manager=self,
+                pool_slot=slot,
+                lease_owner_thread_id=thread_id,
             )
-            if existing_id is not None:
-                logger.debug(f"Re-attaching to existing livy session: {existing_id}")
-                self.livy_global_session.session_id = existing_id
-            else:
-                self.livy_global_session.create_session(data)
-        else:
-            logger.debug(f"Reusing session: {self.livy_global_session.session_id}")
-
-        # 👇 ВАЖНО: помечаем, что эта сессия занята в этом процессе dbt
-        if self.livy_global_session.session_id is not None:
-            USED_LIVY_SESSIONS.add(self.livy_global_session.session_id)
-
-        livyConnection = LivyConnection(
-            connect_url,
-            self.livy_global_session.session_id,
-            auth,
-            headers,
-            session_params,
-            verify_ssl_certificate,
-            session_manager=self,
-        )
-        return livyConnection
 
     def delete_session(self) -> None:
-        if self.livy_global_session is not None:
-            sid = self.livy_global_session.session_id
-            self.livy_global_session.delete_session()
-            if sid is not None:
-                USED_LIVY_SESSIONS.discard(sid)
-            self.livy_global_session = None
-    
+        """
+        cleanup_connections() адаптера вызывает это.
+        keep_session_alive=True  -> НЕ удаляем Livy sessions на сервере, только чистим локально.
+        keep_session_alive=False -> удаляем Livy sessions на сервере.
+        """
+        with self._lock:
+            if not self.keep_session_alive:
+                for slot, session in list(self._sessions_by_slot.items()):
+                    sid = session.session_id
+                    try:
+                        session.delete_session()
+                    except Exception as ex:
+                        logger.error(f"Unable to close the livy session {sid} in slot {slot}, error: {ex}")
+                    if sid is not None:
+                        USED_LIVY_SESSIONS.discard(str(sid))
+
+            self._sessions_by_slot.clear()
+
+            for http in self._http_by_slot.values():
+                try:
+                    http.close()
+                except Exception:
+                    pass
+            self._http_by_slot.clear()
+
+            self._thread_lease.clear()
+
     def _find_existing_session(
         self,
         connect_url: str,
-        auth: Any,
-        headers: Dict[str, Any],
-        verify_ssl_certificate: Optional[bool],
+        http: requests.Session,
         user: Any,
+        exclude_ids: Optional[Set[str]] = None,
     ) -> Optional[str]:
+        exclude_ids = exclude_ids or set()
+
         try:
-            res = requests.get(
-                connect_url + "/sessions",
-                headers=headers,
-                auth=auth,
-                verify=verify_ssl_certificate,
-            )
+            res = http.get(connect_url + "/sessions")
             res.raise_for_status()
         except Exception as ex:
             logger.debug(f"Unable to list Livy sessions for reuse: {ex}")
@@ -527,7 +552,7 @@ class LivyConnectionManager:
         sessions = body.get("sessions", [])
 
         for s in sessions:
-            # Берём только sql-сессии
+            # Только sql-сессии
             if s.get("kind") != "sql":
                 continue
 
@@ -535,13 +560,15 @@ class LivyConnectionManager:
             if state not in ("idle", "busy", "starting", "not_started"):
                 continue
 
-            sid = str(s["id"])
-
-            # Уже кем-то занята в этом процессе dbt → пропускаем
-            if sid in USED_LIVY_SESSIONS:
+            sid = str(s.get("id"))
+            if not sid:
                 continue
 
-            # Фильтр по пользователю (если Livy его возвращает)
+            # Не брать уже занятые сессии (локально)
+            if sid in exclude_ids or sid in USED_LIVY_SESSIONS:
+                continue
+
+            # Фильтр по пользователю
             proxy_user = s.get("proxyUser") or s.get("owner")
             if proxy_user and user and str(proxy_user) != str(user):
                 continue
@@ -551,9 +578,8 @@ class LivyConnectionManager:
         return None
 
 
-
 class LivySessionConnectionWrapper(object):
-    """Connection wrapper for the livy sessoin connection method."""
+    """Connection wrapper for the livy session connection method."""
 
     def __init__(self, handle: "LivyConnection") -> None:
         self.handle: LivyConnection = handle
@@ -598,8 +624,7 @@ class LivySessionConnectionWrapper(object):
 
     @classmethod
     def _fix_binding(cls, value: Any) -> Union[float, str]:
-        """Convert complex datatypes to primitives that can be loaded by
-        the Spark driver"""
+        """Convert complex datatypes to primitives that can be loaded by the Spark driver"""
         if isinstance(value, NUMBERS):
             return float(value)
         elif isinstance(value, datetime):
