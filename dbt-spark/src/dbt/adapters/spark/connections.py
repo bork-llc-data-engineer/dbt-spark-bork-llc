@@ -43,7 +43,7 @@ try:
     import thrift_sasl
     from puresasl.client import SASLClient
 except ImportError:
-    pass  # done deliberately: setting modules to None explicitly violates MyPy contracts by degrading type semantics
+    pass
 
 import base64
 import time
@@ -91,7 +91,7 @@ class SparkCredentials(Credentials):
     verify_ssl_certificate: Optional[bool] = True
     livy_session_pool_size: int = 1
     livy_keep_session_alive: bool = True
-    
+
     @classmethod
     def __pre_deserialize__(cls, data: Any) -> Any:
         data = super().__pre_deserialize__(data)
@@ -219,8 +219,6 @@ class SparkConnectionWrapper(ABC):
 class PyhiveConnectionWrapper(SparkConnectionWrapper):
     """Wrap a Spark connection in a way that no-ops transactions"""
 
-    # https://forums.databricks.com/questions/2157/in-apache-spark-sql-can-we-roll-back-the-transacti.html  # noqa
-
     handle: "pyodbc.Connection"
     _cursor: "Optional[pyodbc.Cursor]"
 
@@ -234,8 +232,6 @@ class PyhiveConnectionWrapper(SparkConnectionWrapper):
 
     def cancel(self) -> None:
         if self._cursor:
-            # Handle bad response in the pyhive lib when
-            # the connection is cancelled
             try:
                 self._cursor.cancel()
             except EnvironmentError as exc:
@@ -243,8 +239,6 @@ class PyhiveConnectionWrapper(SparkConnectionWrapper):
 
     def close(self) -> None:
         if self._cursor:
-            # Handle bad response in the pyhive lib when
-            # the connection is cancelled
             try:
                 self._cursor.close()
             except EnvironmentError as exc:
@@ -262,11 +256,6 @@ class PyhiveConnectionWrapper(SparkConnectionWrapper):
         if sql.strip().endswith(";"):
             sql = sql.strip()[:-1]
 
-        # Reaching into the private enumeration here is bad form,
-        # but there doesn't appear to be any way to determine that
-        # a query has completed executing from the pyhive public API.
-        # We need to use an async query + poll here, otherwise our
-        # request may be dropped after ~5 minutes by the thrift server
         STATE_PENDING = [
             ThriftState.INITIALIZED_STATE,
             ThriftState.RUNNING_STATE,
@@ -288,19 +277,9 @@ class PyhiveConnectionWrapper(SparkConnectionWrapper):
 
         while state in STATE_PENDING:
             logger.debug("Poll status: {}, sleeping".format(state))
-
             poll_state = self._cursor.poll()
             state = poll_state.operationState
 
-        # If an errorMessage is present, then raise a database exception
-        # with that exact message. If no errorMessage is present, the
-        # query did not necessarily succeed: check the state against the
-        # known successful states, raising an error if the query did not
-        # complete in a known good state. This can happen when queries are
-        # cancelled, for instance. The errorMessage will be None, but the
-        # state of the query will be "cancelled". By raising an exception
-        # here, we prevent dbt from showing a status of OK when the query
-        # has in fact failed.
         if poll_state.errorMessage:
             logger.debug("Poll response: {}".format(poll_state))
             logger.debug("Poll status: {}".format(state))
@@ -314,8 +293,6 @@ class PyhiveConnectionWrapper(SparkConnectionWrapper):
 
     @classmethod
     def _fix_binding(cls, value: Any) -> Union[float, str]:
-        """Convert complex datatypes to primitives that can be loaded by
-        the Spark driver"""
         if isinstance(value, NUMBERS):
             return float(value)
         elif isinstance(value, datetime):
@@ -338,11 +315,9 @@ class PyodbcConnectionWrapper(PyhiveConnectionWrapper):
         assert self._cursor, "Cursor not available"
         if sql.strip().endswith(";"):
             sql = sql.strip()[:-1]
-        # pyodbc does not handle a None type binding!
         if bindings is None:
             self._cursor.execute(sql)
         else:
-            # pyodbc only supports `qmark` sql params!
             query = sqlparams.SQLParams("format", "qmark")
             sql, bindings = query.format(sql, bindings)
             self._cursor.execute(sql, *bindings)
@@ -354,21 +329,30 @@ class SparkConnectionManager(SQLConnectionManager):
     SPARK_CLUSTER_HTTP_PATH = "/sql/protocolv1/o/{organization}/{cluster}"
     SPARK_SQL_ENDPOINT_HTTP_PATH = "/sql/1.0/endpoints/{endpoint}"
     SPARK_CONNECTION_URL = "{host}:{port}" + SPARK_CLUSTER_HTTP_PATH
+
+    # Один пул-менеджер на (host,user) — внутри него pool_size слотов
     connection_managers: Dict[Hashable, LivyConnectionManager] = {}
 
-    # слот пула -> LivyConnectionManager
-    connection_managers: Dict[int, LivyConnectionManager] = {}
-    # thread_id -> номер слота пула
-    thread_slots: Dict[Hashable, int] = {}
-    # фактический размер пула (инициализируем по первому коннекту)
-    livy_pool_size: int = 0
     livy_keep_session_alive: bool = True
-    
+
+    @classmethod
+    def cleanup_connections(cls) -> None:
+        # стандартная зачистка dbt
+        super().cleanup_connections()
+
+        # зачистка livy-пула
+        for mgr in list(cls.connection_managers.values()):
+            try:
+                mgr.delete_session()
+            except Exception as ex:
+                logger.debug(f"Livy pool cleanup failed: {ex}")
+
+        cls.connection_managers.clear()
+
     @contextmanager
     def exception_handler(self, sql: str) -> Generator[None, None, None]:
         try:
             yield
-
         except Exception as exc:
             logger.debug("Error while running:\n{}".format(sql))
             logger.debug(exc)
@@ -387,11 +371,9 @@ class SparkConnectionManager(SQLConnectionManager):
 
     @classmethod
     def get_response(cls, cursor: Any) -> AdapterResponse:
-        # https://github.com/dbt-labs/dbt-spark/issues/142
         message = "OK"
         return AdapterResponse(_message=message)
 
-    # No transactions on Spark....
     def add_begin_query(self, *args: Any, **kwargs: Any) -> None:
         logger.debug("NotImplemented: add_begin_query")
 
@@ -407,7 +389,6 @@ class SparkConnectionManager(SQLConnectionManager):
     @classmethod
     def validate_creds(cls, creds: Any, required: Iterable[str]) -> None:
         method = creds.method
-
         for key in required:
             if not hasattr(creds, key):
                 raise DbtConfigError(
@@ -430,7 +411,6 @@ class SparkConnectionManager(SQLConnectionManager):
                 if creds.method == SparkConnectionMethod.HTTP:
                     cls.validate_creds(creds, ["token", "host", "port", "cluster", "organization"])
 
-                    # Prepend https:// if it is missing
                     host = creds.host
                     if not host.startswith("https://"):
                         host = "https://" + creds.host
@@ -455,6 +435,7 @@ class SparkConnectionManager(SQLConnectionManager):
                         configuration=creds.server_side_parameters,
                     )
                     handle = PyhiveConnectionWrapper(conn)
+
                 elif creds.method == SparkConnectionMethod.THRIFT:
                     cls.validate_creds(creds, ["host", "port", "user", "schema"])
 
@@ -480,8 +461,9 @@ class SparkConnectionManager(SQLConnectionManager):
                             kerberos_service_name=creds.kerberos_service_name,
                             password=creds.password,
                             configuration=creds.server_side_parameters,
-                        )  # noqa
+                        )
                     handle = PyhiveConnectionWrapper(conn)
+
                 elif creds.method == SparkConnectionMethod.ODBC:
                     if creds.cluster is not None:
                         required_fields = [
@@ -511,12 +493,12 @@ class SparkConnectionManager(SQLConnectionManager):
                     cls.validate_creds(creds, required_fields)
                     dbt_spark_version = __version__.version
                     user_agent_entry = (
-                        f"dbt-labs-dbt-spark/{dbt_spark_version} (Databricks)"  # noqa
+                        f"dbt-labs-dbt-spark/{dbt_spark_version} (Databricks)"
                     )
-                    # http://simba.wpengine.com/products/Spark/doc/ODBC_InstallGuide/unix/content/odbc/hi/configuring/serverside.htm
+
                     ssp = {f"SSP_{k}": f"{{{v}}}" for k, v in creds.server_side_parameters.items()}
+
                     if creds.token is not None:
-                        # https://www.simba.com/products/Spark/doc/v2/ODBC_InstallGuide/unix/content/odbc/options/driver.htm
                         connection_str = _build_odbc_connnection_string(
                             DRIVER=creds.driver,
                             HOST=creds.host,
@@ -548,89 +530,59 @@ class SparkConnectionManager(SQLConnectionManager):
 
                     conn = pyodbc.connect(connection_str, autocommit=True)
                     handle = PyodbcConnectionWrapper(conn)
+
                 elif creds.method == SparkConnectionMethod.SESSION:
-                    from .session import (  # noqa: F401
-                        Connection,
+                    from .session import (
+                        Connection as SessionConnection,
                         SessionConnectionWrapper,
                     )
 
                     handle = SessionConnectionWrapper(
-                        Connection(server_side_parameters=creds.server_side_parameters)
+                        SessionConnection(server_side_parameters=creds.server_side_parameters)
                     )
 
                 elif creds.method == SparkConnectionMethod.LIVY:
                     cls.livy_keep_session_alive = getattr(creds, "livy_keep_session_alive", True)
-                    lock.acquire()
-                    try:
-                        thread_id = cls.get_thread_identifier()
 
-                        # 1) инициализируем размер пула по профилю
-                        if cls.livy_pool_size == 0:
-                            pool_size = getattr(creds, "livy_session_pool_size", None) or 1
-                            try:
-                                cls.livy_pool_size = max(1, int(pool_size))
-                            except Exception:
-                                cls.livy_pool_size = 1
-                        # теперь cls.livy_pool_size > 0
+                    # dbt-thread id (а не threading.get_ident())
+                    thread_id = cls.get_thread_identifier()
 
-                        # 2) находим слот пула для этого thread
-                        if thread_id in cls.thread_slots:
-                            slot = cls.thread_slots[thread_id]
-                        else:
-                            # если ещё есть свободные слоты — создаём новый
-                            if len(cls.connection_managers) < cls.livy_pool_size:
-                                slot = len(cls.connection_managers)
-                            else:
-                                # иначе делим потоки по уже существующим слотам
-                                slot = hash(thread_id) % cls.livy_pool_size
+                    # пул на (host,user)
+                    key = (creds.host, creds.user)
 
-                            cls.thread_slots[thread_id] = slot
-
-                        # 3) создаём LivyConnectionManager для слота, если ещё нет
-                        if slot not in cls.connection_managers:
-                            cls.connection_managers[slot] = LivyConnectionManager()
-
-                        livy_mgr = cls.connection_managers[slot]
-
-                        # 4) коннектимся через выбранный менеджер
-                        handle = LivySessionConnectionWrapper(  # type: ignore
-                            livy_mgr.connect(
-                                creds.host,
-                                creds.user,
-                                creds.password,
-                                creds.auth,
-                                creds.livy_session_parameters,
-                                creds.verify_ssl_certificate,
-                            )
-                        )
-                        connection.state = ConnectionState.OPEN  # type: ignore
-
-                        session_id = getattr(livy_mgr.livy_global_session, "session_id", None)
-                        logger.debug(
-                            f"[LIVY POOL] thread_id={thread_id}, slot={slot}, session_id={session_id}"
+                    if key not in cls.connection_managers:
+                        cls.connection_managers[key] = LivyConnectionManager(
+                            pool_size=getattr(creds, "livy_session_pool_size", 1) or 1,
+                            keep_session_alive=getattr(creds, "livy_keep_session_alive", True),
                         )
 
-                    except Exception as ex:
-                        logger.debug("Connection error: {}".format(ex))
-                        connection.state = ConnectionState.FAIL  # type: ignore
-                        raise ex
+                    livy_mgr = cls.connection_managers[key]
 
-                    finally:
-                        lock.release()
-
+                    handle = LivySessionConnectionWrapper(  # type: ignore
+                        livy_mgr.connect(
+                            creds.host,
+                            creds.user,
+                            creds.password,
+                            creds.auth,
+                            creds.livy_session_parameters,
+                            creds.verify_ssl_certificate,
+                            thread_id=thread_id,
+                        )
+                    )
+                    connection.state = ConnectionState.OPEN  # type: ignore
 
                 else:
                     raise DbtConfigError(f"invalid credential method: {creds.method}")
                 break
+
             except Exception as e:
                 exc = e
                 if isinstance(e, EOFError):
-                    # The user almost certainly has invalid credentials.
-                    # Perhaps a token expired, or something
                     msg = "Failed to connect"
                     if creds.token is not None:
                         msg += ", is your token valid?"
                     raise FailedToConnectError(msg) from e
+
                 retryable_message = _is_retryable_error(e)
                 if retryable_message and creds.connect_retries > 0:
                     msg = (
@@ -640,6 +592,7 @@ class SparkConnectionManager(SQLConnectionManager):
                     )
                     logger.warning(msg)
                     time.sleep(creds.connect_timeout)
+
                 elif creds.retry_all and creds.connect_retries > 0:
                     msg = (
                         f"Warning: {getattr(exc, 'message', 'No message')}, "
@@ -661,13 +614,6 @@ class SparkConnectionManager(SQLConnectionManager):
 
     @classmethod
     def data_type_code_to_name(cls, type_code: Union[type, str]) -> str:  # type:ignore
-        """
-        :param Union[type, str] type_code: The sql to execute.
-            * type_code is a python type (!) in pyodbc https://github.com/mkleehammer/pyodbc/wiki/Cursor#description, and a string for other spark runtimes.
-            * ignoring the type annotation on the signature for this adapter instead of updating the base class because this feels like a really special case.
-        :return: stringified the cursor type_code
-        :rtype: str
-        """
         if isinstance(type_code, str):
             return type_code
         return type_code.__name__.upper()
@@ -688,20 +634,13 @@ def build_ssl_transport(
         auth = "NONE"
     socket = TSSLSocket(host, port, cert_reqs=ssl.CERT_NONE)
     if auth == "NOSASL":
-        # NOSASL corresponds to hive.server2.authentication=NOSASL
-        # in hive-site.xml
         transport = thrift.transport.TTransport.TBufferedTransport(socket)
     elif auth in ("LDAP", "KERBEROS", "NONE", "CUSTOM"):
-        # Defer import so package dependency is optional
         if auth == "KERBEROS":
-            # KERBEROS mode in hive.server2.authentication is GSSAPI
-            # in sasl library
             sasl_auth = "GSSAPI"
         else:
             sasl_auth = "PLAIN"
             if password is None:
-                # Password doesn't matter in NONE mode, just needs
-                # to be nonempty.
                 password = "x"
 
         def sasl_factory() -> SASLClient:
